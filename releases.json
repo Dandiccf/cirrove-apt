@@ -1,5 +1,7 @@
 {
   "source_repo": "Dandiccf/cirrove",
-  "previous": [],
-  "current": "v0.5.1"
+  "previous": [
+    "v0.5.1"
+  ],
+  "current": "v0.6.0"
 }

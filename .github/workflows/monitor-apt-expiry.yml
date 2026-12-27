@@ -1,0 +1,27 @@
+name: Monitor APT InRelease Validity
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 8 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-live-https-apt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify HTTPS InRelease signature and >= 72h remaining validity
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -fsSL https://dandiccf.github.io/cirrove-apt/dists/noble/InRelease -o "$tmp/InRelease"
+          curl -fsSL https://dandiccf.github.io/cirrove-apt/cirrove-archive-keyring.gpg -o "$tmp/live-keyring.gpg"
+          cmp -s cirrove-archive-keyring.gpg "$tmp/live-keyring.gpg"
+          gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$tmp/InRelease"
+          expires=$(date -d "$(sed -n 's/^Valid-Until: //p' "$tmp/InRelease")" +%s)
+          remaining=$(( expires - $(date +%s) ))
+          echo "APT InRelease remaining validity: ${remaining}s"
+          (( remaining >= 259200 )) || { echo "ALERT: InRelease expires in <72h!" >&2; exit 1; }

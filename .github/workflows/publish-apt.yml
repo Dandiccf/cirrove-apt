@@ -1,0 +1,112 @@
+name: Publish Signed APT Repository
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Refresh Date / Valid-Until (+7d) every 72 hours (96h safety margin before 7d expiry)
+    - cron: '0 6 */3 * *'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  attestations: read
+
+concurrency:
+  group: "pages-apt"
+  cancel-in-progress: false
+
+jobs:
+  stage-sign-and-deploy:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage, verify Sigstore provenance, and sign APT metadata
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APT_SIGNING_SUBKEY_ASC: ${{ secrets.APT_SIGNING_SUBKEY_ASC }}
+          APT_SIGNING_SUBKEY_FPR: ${{ secrets.APT_SIGNING_SUBKEY_FPR }}
+        run: |
+          set -euo pipefail
+          umask 077
+          WORK="$(mktemp -d)"
+          GNUPGHOME="$WORK/signer-gnupg"
+          mkdir -m 0700 "$GNUPGHOME"
+          export GNUPGHOME
+
+          # Import operational signing subkey and assert primary master secret is absent (sec#)
+          printf '%s\n' "$APT_SIGNING_SUBKEY_ASC" | gpg --no-options --batch --import
+          gpg --no-options --with-colons -K | awk -F: '$1 == "sec" { if ($15 != "#") { print "FATAL: primary secret key present!"; exit 1 } }'
+
+          SOURCE_REPO=$(jq -r '.source_repo' releases.json)
+          CURRENT_TAG=$(jq -r '.current' releases.json)
+          mapfile -t PREV_TAGS < <(jq -r '.previous[]' releases.json)
+
+          download_and_verify() {
+            local tag=$1 dest=$2
+            mkdir -p "$dest"
+            gh release download "$tag" --repo "$SOURCE_REPO" --pattern '*_amd64.deb' --dir "$dest"
+            for deb in "$dest"/*_amd64.deb; do
+              gh attestation verify "$deb" \
+                --repo "$SOURCE_REPO" \
+                --signer-workflow "${SOURCE_REPO}/.github/workflows/ci.yml" \
+                --source-ref refs/heads/main
+            done
+          }
+
+          PREV_ARGS=()
+          idx=0
+          for ptag in "${PREV_TAGS[@]}"; do
+            [[ -n "$ptag" ]] || continue
+            idx=$((idx + 1))
+            in_dir="$WORK/in-prev-$idx"
+            snap_dir="$WORK/snap-prev-$idx"
+            download_and_verify "$ptag" "$in_dir"
+            core_deb=$(ls "$in_dir"/cirrove_[0-9]*_amd64.deb)
+            desk_deb=$(ls "$in_dir"/cirrove-desktop_[0-9]*_amd64.deb)
+            ./scripts/stage-apt.sh "$snap_dir" "$core_deb" "$desk_deb"
+            PREV_ARGS+=(--previous "$snap_dir")
+          done
+
+          CUR_IN="$WORK/in-current"
+          SITE_DIR="$WORK/site"
+          download_and_verify "$CURRENT_TAG" "$CUR_IN"
+          cur_core=$(ls "$CUR_IN"/cirrove_[0-9]*_amd64.deb)
+          cur_desk=$(ls "$CUR_IN"/cirrove-desktop_[0-9]*_amd64.deb)
+
+          ./scripts/stage-apt.sh "${PREV_ARGS[@]}" "$SITE_DIR" "$cur_core" "$cur_desk"
+
+          DIST="$SITE_DIR/dists/noble"
+          gpg --no-options --batch --digest-algo SHA512 \
+            --local-user "${APT_SIGNING_SUBKEY_FPR}!" \
+            --clearsign --output "$DIST/InRelease" "$DIST/Release"
+          gpg --no-options --batch --digest-algo SHA512 \
+            --local-user "${APT_SIGNING_SUBKEY_FPR}!" \
+            --armor --detach-sign --output "$DIST/Release.gpg" "$DIST/Release"
+
+          install -m 0644 cirrove-archive-keyring.gpg "$SITE_DIR/cirrove-archive-keyring.gpg"
+          install -m 0644 cirrove-archive-keyring.asc "$SITE_DIR/cirrove-archive-keyring.asc"
+          touch "$SITE_DIR/.nojekyll"
+
+          # Verify signature, Acquire-By-Hash, and >= 6 days validity before upload
+          gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$DIST/InRelease"
+          gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$DIST/Release.gpg" "$DIST/Release"
+          grep -Fx 'Acquire-By-Hash: yes' "$DIST/Release" >/dev/null
+          expires=$(date -d "$(sed -n 's/^Valid-Until: //p' "$DIST/InRelease")" +%s)
+          (( expires - $(date +%s) >= 518400 ))
+
+          mv "$SITE_DIR" "$RUNNER_TEMP/apt-pages-site"
+          sha256sum "$RUNNER_TEMP/apt-pages-site/dists/noble/InRelease" "$RUNNER_TEMP/apt-pages-site/cirrove-archive-keyring.gpg"
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/apt-pages-site
+      - id: deployment
+        uses: actions/deploy-pages@v4

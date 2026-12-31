@@ -13,15 +13,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Verify HTTPS InRelease signature and >= 72h remaining validity
+      - name: Verify HTTPS InRelease signature and >= 72h remaining validity across noble and resolute
         run: |
           set -euo pipefail
           tmp="$(mktemp -d)"
-          curl -fsSL https://dandiccf.github.io/cirrove-apt/dists/noble/InRelease -o "$tmp/InRelease"
           curl -fsSL https://dandiccf.github.io/cirrove-apt/cirrove-archive-keyring.gpg -o "$tmp/live-keyring.gpg"
           cmp -s cirrove-archive-keyring.gpg "$tmp/live-keyring.gpg"
-          gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$tmp/InRelease"
-          expires=$(date -d "$(sed -n 's/^Valid-Until: //p' "$tmp/InRelease")" +%s)
-          remaining=$(( expires - $(date +%s) ))
-          echo "APT InRelease remaining validity: ${remaining}s"
-          (( remaining >= 259200 )) || { echo "ALERT: InRelease expires in <72h!" >&2; exit 1; }
+          for suite in noble resolute; do
+            curl -fsSL "https://dandiccf.github.io/cirrove-apt/dists/${suite}/InRelease" -o "$tmp/InRelease-${suite}"
+            gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$tmp/InRelease-${suite}"
+            grep -Fx "Suite: ${suite}" "$tmp/InRelease-${suite}" >/dev/null
+            expires=$(date -d "$(sed -n 's/^Valid-Until: //p' "$tmp/InRelease-${suite}")" +%s)
+            remaining=$(( expires - $(date +%s) ))
+            echo "APT ${suite} InRelease remaining validity: ${remaining}s"
+            (( remaining >= 259200 )) || { echo "ALERT: ${suite} InRelease expires in <72h!" >&2; exit 1; }
+          done

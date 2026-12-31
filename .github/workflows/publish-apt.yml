@@ -82,27 +82,34 @@ jobs:
 
           ./scripts/stage-apt.sh "${PREV_ARGS[@]}" "$SITE_DIR" "$cur_core" "$cur_desk"
 
-          DIST="$SITE_DIR/dists/noble"
-          gpg --no-options --batch --digest-algo SHA512 \
-            --local-user "${APT_SIGNING_SUBKEY_FPR}!" \
-            --clearsign --output "$DIST/InRelease" "$DIST/Release"
-          gpg --no-options --batch --digest-algo SHA512 \
-            --local-user "${APT_SIGNING_SUBKEY_FPR}!" \
-            --armor --detach-sign --output "$DIST/Release.gpg" "$DIST/Release"
+          for suite in noble resolute; do
+            DIST="$SITE_DIR/dists/$suite"
+            gpg --no-options --batch --digest-algo SHA512 \
+              --local-user "${APT_SIGNING_SUBKEY_FPR}!" \
+              --clearsign --output "$DIST/InRelease" "$DIST/Release"
+            gpg --no-options --batch --digest-algo SHA512 \
+              --local-user "${APT_SIGNING_SUBKEY_FPR}!" \
+              --armor --detach-sign --output "$DIST/Release.gpg" "$DIST/Release"
+
+            # Verify signature, suite codename, Acquire-By-Hash, and >= 6 days validity before upload
+            gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$DIST/InRelease"
+            gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$DIST/Release.gpg" "$DIST/Release"
+            grep -Fx "Suite: $suite" "$DIST/Release" >/dev/null
+            grep -Fx "Codename: $suite" "$DIST/Release" >/dev/null
+            grep -Fx 'Acquire-By-Hash: yes' "$DIST/Release" >/dev/null
+            expires=$(date -d "$(sed -n 's/^Valid-Until: //p' "$DIST/InRelease")" +%s)
+            (( expires - $(date +%s) >= 518400 ))
+          done
 
           install -m 0644 cirrove-archive-keyring.gpg "$SITE_DIR/cirrove-archive-keyring.gpg"
           install -m 0644 cirrove-archive-keyring.asc "$SITE_DIR/cirrove-archive-keyring.asc"
           touch "$SITE_DIR/.nojekyll"
 
-          # Verify signature, Acquire-By-Hash, and >= 6 days validity before upload
-          gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$DIST/InRelease"
-          gpgv --keyring "$PWD/cirrove-archive-keyring.gpg" "$DIST/Release.gpg" "$DIST/Release"
-          grep -Fx 'Acquire-By-Hash: yes' "$DIST/Release" >/dev/null
-          expires=$(date -d "$(sed -n 's/^Valid-Until: //p' "$DIST/InRelease")" +%s)
-          (( expires - $(date +%s) >= 518400 ))
-
           mv "$SITE_DIR" "$RUNNER_TEMP/apt-pages-site"
-          sha256sum "$RUNNER_TEMP/apt-pages-site/dists/noble/InRelease" "$RUNNER_TEMP/apt-pages-site/cirrove-archive-keyring.gpg"
+          sha256sum \
+            "$RUNNER_TEMP/apt-pages-site/dists/noble/InRelease" \
+            "$RUNNER_TEMP/apt-pages-site/dists/resolute/InRelease" \
+            "$RUNNER_TEMP/apt-pages-site/cirrove-archive-keyring.gpg"
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
